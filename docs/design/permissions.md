@@ -112,63 +112,73 @@ flowchart TD
 
     C[1a: deny rule for entire tool?] -->|yes| DENY[deny]
     C -->|no| D[1b: ask rule for entire tool?]
-    D -->|yes, not sandbox-auto-allow| ASK
+    D -->|yes, not sandbox-auto-allow| L
     D -->|no / sandbox override| E[1c: tool.checkPermissions]
 
     E --> F{result?}
-    F -->|deny| DENY
-    F -->|ask + requiresUserInteraction| ASK
-    F -->|ask + explicit ask rule| ASK
+    F -->|1d: deny| DENY
+    F -->|1e: ask + requiresUserInteraction| L
+    F -->|1f: ask + explicit ask rule| L
     F -->|ask + safetyCheck| G[1g: safety-check immune to bypass]
-    G --> ASK
-    F -->|allow / passthrough| H
+    G --> L
+    F -->|allow / passthrough / other ask| H
 
     H[2a: check mode] --> I{mode?}
     I -->|bypassPermissions or plan+bypass avail| ALLOW
     I -->|other| J[2b: toolAlwaysAllowedRule?]
     J -->|yes| ALLOW
-    J -->|no| K[3: passthrough → ask]
+    J -->|no| K{3: tool permission result?}
+    K -->|allow| ALLOW
+    K -->|passthrough| P[convert to ask]
+    K -->|ask| L
+    P --> L
 
-    K --> L{mode at resolve time?}
-    L -->|dontAsk| DENY
-    L -->|auto| M[YOLO classifier]
+    L{dontAsk mode?}
+    L -->|yes| DENY
+    L -->|no| AUTO{auto handling active?}
+    AUTO -->|yes| M[auto guards, fast paths, classifier]
     M -->|allow| ALLOW
     M -->|deny| DENY
-    M -->|unavailable, fail-closed| DENY
-    M -->|unavailable, fail-open| ASK
-    M -->|transcript too long| ASK
-    L -->|shouldAvoidPermissionPrompts| N[run PermissionRequest hooks]
+    M -->|return ask| ASK
+    M -->|abort| ABORT([abort])
+    AUTO -->|no| AVOID{shouldAvoidPermissionPrompts?}
+    AVOID -->|yes| N[run PermissionRequest hooks]
     N -->|hook allows| ALLOW
     N -->|hook denies| DENY
     N -->|no decision| DENY
-    L -->|default / acceptEdits / plan| ASK
+    AVOID -->|no| ASK
 
-    ASK([interactive prompt])
-    ALLOW([allow → tool.call])
+    ASK([return ask → normal permission handling])
+    ALLOW([allow → continue toward tool execution])
     DENY([deny → report to model])
 ```
 
 ### Steps in plain terms
 
-**Steps 1a–1g** are rule-based and synchronous. They run before any mode check and before bypass mode is consulted, so deny rules and explicit ask rules cannot be overridden by `bypassPermissions`.
+**Steps 1a–1g** check whole-tool rules and the tool's own permission result before the central bypass and whole-tool allow checks:
 
-- **1a**: Blanket deny rule for the tool name → immediate deny.
-- **1b**: Blanket ask rule for the tool name → ask (unless the Bash sandbox can auto-allow it).
-- **1c**: `tool.checkPermissions()` — tool-specific logic evaluates the actual input (e.g., Bash subcommand matching, file path checks).
-- **1d**: Tool returned deny → deny.
-- **1e**: Tool requires user interaction even in bypass mode → respect its ask.
-- **1f**: Tool returned ask from an explicit ask rule (not just "no opinion") → respect the rule even in bypass mode.
-- **1g**: Safety-check paths (`.git/`, `.claude/`, shell configs) → bypass-immune; always prompt.
+- **1a**: A whole-tool deny rule → deny.
+- **1b**: A whole-tool ask rule → return `ask`, unless the Bash sandbox auto-allow exception applies.
+- **1c**: Await `tool.checkPermissions()`. The tool evaluates the input, including any applicable input-specific rules (for example, `Bash(git status)`) and path checks. It can return `allow`, `deny`, `ask`, or `passthrough`.
+- **1d**: A tool-level `deny` → deny.
+- **1e**: If the tool requires user interaction, return its `ask`.
+- **1f**: If the `ask` comes from an explicit input-specific ask rule, return it.
+- **1g**: If the `ask` comes from a safety check, return it.
 
-**Step 2a**: If no rule objected, check `bypassPermissions` mode (or plan mode inheriting bypass). Allow immediately.
+These early `ask` results are not overridden by the bypass or whole-tool allow checks below.
 
-**Step 2b**: Check the allow-rules table. If the entire tool is allowed, allow immediately.
+The remaining `allow`, `passthrough`, and ordinary `ask` results continue to step 2a:
 
-**Step 3**: Tool returned passthrough → convert to ask. Then apply mode-based resolution:
-- `dontAsk` → deny.
-- `auto` → YOLO ML classifier decides.
-- `shouldAvoidPermissionPrompts` → run `PermissionRequest` hooks, then auto-deny if no hook acts.
-- `default` / `acceptEdits` / `plan` → show interactive permission prompt.
+- **2a**: If the current mode is `bypassPermissions`, or `plan` with bypass available, allow.
+- **2b**: Otherwise, check for a whole-tool allow rule, such as `Bash` in `permissions.allow`. If it matches, allow.
+- **3**: Otherwise, preserve `allow` or `ask`; convert `passthrough` to `ask`. An `allow` returns without further mode-based resolution.
+
+An `ask` returned at any of these stages is resolved by the outer permission flow:
+
+- `dontAsk` converts it to `deny` first.
+- When classifier handling is enabled for `auto` or plan with auto active, guards, fast paths, and the classifier can return `allow`, `deny`, or `ask`, or abort. Some asks require interaction and skip the classifier; failure or denial limits can also lead back to normal permission handling.
+- Otherwise, if prompts should be avoided, `PermissionRequest` hooks can allow or deny; no hook decision means deny.
+- Otherwise, return `ask` to the normal permission flow, which can prompt the user.
 
 ---
 
@@ -245,6 +255,46 @@ Rules can be added from multiple sources. Persistence depends on source:
 | `session` | Granted during session | In-memory |
 
 `applyPermissionUpdate` and `persistPermissionUpdates` handle in-memory and on-disk mutations respectively. `syncPermissionRulesFromDisk` replaces disk-sourced rules atomically (clears all disk sources before re-applying) to ensure removed rules don't persist as stale entries.
+
+---
+
+## Source Reading Plan
+
+For a source-order walkthrough of this plan, see [Permission System Internals](./permissions-internals.md).
+
+Follow one tool call through the permission system first, then study how rules are loaded and how individual tools evaluate their inputs. The main path is:
+
+```text
+toolExecution
+  → PreToolUse hooks and permission decision
+  → canUseTool
+  → hasPermissionsToUseTool
+  → tool.checkPermissions
+  → allow / deny / ask
+  → tool.call, if execution proceeds
+```
+
+This is a reading map: hook decisions and different session interfaces can take different branches.
+
+1. **Understand the contracts.** Read [`PermissionResult`, `PermissionDecision`, and decision reasons](../../types/permissions.ts), then [`ToolPermissionContext` and `Tool.checkPermissions`](../../Tool.ts). Look for the difference between an intermediate `passthrough` and a final decision, and how `updatedInput` and the decision reason are carried forward.
+
+2. **Place the check in the tool lifecycle.** In [`toolExecution.ts`](../../services/tools/toolExecution.ts), follow input validation, `PreToolUse` hooks, permission resolution, and the eventual `tool.call()`. Then read `resolveHookPermissionDecision` in [`toolHooks.ts`](../../services/tools/toolHooks.ts): a hook can contribute a decision, but its `allow` is still checked against applicable deny and ask rules.
+
+3. **Trace the central decision algorithm.** Read `hasPermissionsToUseToolInner` in [`permissions.ts`](../../utils/permissions/permissions.ts), then its caller `hasPermissionsToUseTool`. Follow the [Permission Check Flow](#permission-check-flow) alongside the source: whole-tool deny and ask rules, the tool's own check, early returns, bypass, whole-tool allow, and `passthrough` conversion. The outer function handles `dontAsk`, auto mode, and prompt avoidance.
+
+4. **Trace settings into rule matching.** Read `initializeToolPermissionContext` in [`permissionSetup.ts`](../../utils/permissions/permissionSetup.ts), rule loading in [`permissionsLoader.ts`](../../utils/permissions/permissionsLoader.ts), and parsing in [`permissionRuleParser.ts`](../../utils/permissions/permissionRuleParser.ts). Return to `toolMatchesRule` and `getRuleByContentsForToolName` in [`permissions.ts`](../../utils/permissions/permissions.ts) and trace `Bash` and `Bash(git status)` separately: the former is a whole-tool rule, while the latter is evaluated by the tool against its input.
+
+5. **Study a file edit.** Follow `FileEditTool.checkPermissions` in [`FileEditTool.ts`](../../tools/FileEditTool/FileEditTool.ts) into `checkWritePermissionForTool` and `checkPathSafetyForAutoEdit` in [`filesystem.ts`](../../utils/permissions/filesystem.ts). Examine how rules, working directories, and path safety contribute to the decision.
+
+6. **Study Bash permission checks.** Start with `BashTool.checkPermissions` in [`BashTool.tsx`](../../tools/BashTool/BashTool.tsx), then follow `bashToolHasPermission` in [`bashPermissions.ts`](../../tools/BashTool/bashPermissions.ts). Start with a simple command before examining compound commands, redirects, wrappers, and path constraints.
+
+7. **Follow an unresolved ask.** For interactive sessions, read [`useCanUseTool.tsx`](../../hooks/useCanUseTool.tsx) and the [interactive handler](../../hooks/toolPermission/handlers/interactiveHandler.ts). For headless and SDK paths, follow `getCanUseToolFn` in [`cli/print.ts`](../../cli/print.ts). Compare how the session interface handles a decision that still needs resolution.
+
+8. **Examine updates and auto mode.** Read [`PermissionUpdate.ts`](../../utils/permissions/PermissionUpdate.ts) for in-memory and persisted updates. Then revisit the auto-mode branch of `hasPermissionsToUseTool` and follow `classifyYoloAction` in [`yoloClassifier.ts`](../../utils/permissions/yoloClassifier.ts) into `sideQuery`.
+
+As a practical exercise, trace three cases: a whole-tool `Bash` allow rule, an input-specific `Bash(git status)` allow rule, and a file edit that produces a safety-check `ask`. For each, record which function creates the decision, its behavior and reason, and which later layer can still transform it.
+
+This is a recovered source archive. Auto-mode paths are feature-gated, and the local preload shim disables feature checks; reading these paths does not establish that they can run in this checkout.
 
 ---
 

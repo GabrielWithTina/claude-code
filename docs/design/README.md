@@ -167,6 +167,8 @@ sequenceDiagram
 | [tools/README.md](./tools/README.md) | Tool-specific design documents, grouped by subsystem, including AgentTool internals |
 | [tools/orchestration-internals.md](./tools/orchestration-internals.md) | Source-order tool-call bridge: streaming/non-streaming scheduling, invocation pipeline, hooks, permissions, result delivery, and cancellation |
 | [permissions.md](./permissions.md) | Permission modes, `ToolPermissionContext`, rule sources, `canUseTool` dispatch, protected files |
+| [permissions-internals.md](./permissions-internals.md) | Source-order permission lifecycle, rule matching, tool-specific checks, session resolution, and auto mode |
+| [permissions/](./permissions/decision-engine.md) | Function-level permission internals: decision engine, context and rules, tool checks, session resolution, and classifier |
 | [coordinator.md](./coordinator.md) | Multi-agent coordinator mode: coordinator vs worker roles, system prompt injection, agent lifecycle |
 | [autodream.md](./autodream.md) | Background memory consolidation: enabled precondition + three gates, dream agent, consolidation lock |
 | [commands.md](./commands.md) | Slash command registry, custom skill commands, dispatch flow |
